@@ -1,0 +1,10 @@
+# 本地私有文件，不要提交到 GitHub
+*.itb
+*.bin
+*.tar.gz
+*.tgz
+*.zip
+*.log
+.env
+*.secrets
+Nikki_交接文档*.md
