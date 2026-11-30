@@ -32,7 +32,15 @@ jobs:
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        set -euxo pipefail
+        echo "===== disk BEFORE cleanup ====="
+        df -hT / /mnt 2>/dev/null || df -hT /
+
+        # 删除 runner 镜像里用不到的大件，给根分区留出运行日志的空间
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+          /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache \
+          /usr/local/share/boost /usr/share/swift /opt/microsoft \
+          /usr/lib/jvm /usr/local/.ghcup || true
         sudo docker image prune --all --force || true
         sudo -E apt-get -qq update
         sudo -E apt-get -qq install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
@@ -45,8 +53,29 @@ jobs:
         sudo -E apt-get -qq autoremove --purge
         sudo -E apt-get -qq clean
         sudo timedatectl set-timezone "$TZ"
-        sudo mkdir -p /workdir
-        sudo chown "$USER:$GROUPS" /workdir
+
+        # 关键修复：编译目录放到 /mnt（GitHub 托管 runner 的临时数据盘，约 74GB）
+        # 根分区通常只有约 20GB 可用，OpenWrt 全量编译必然写满，连 runner 自己的日志都写不进去。
+        if [ -d /mnt ] && [ "$(df -Pk /mnt | awk 'NR==2 {print $4}')" -gt 20971520 ]; then
+          BUILD_ROOT=/mnt/workdir
+          TMP_ROOT=/mnt/tmp
+        else
+          BUILD_ROOT=/workdir
+          TMP_ROOT=/workdir/tmp
+        fi
+        sudo mkdir -p "$BUILD_ROOT" "$TMP_ROOT"
+        sudo chown -R "$USER:$(id -gn)" "$BUILD_ROOT" "$TMP_ROOT"
+        if [ "$BUILD_ROOT" != "/workdir" ]; then
+          # 兼容原有脚本：/workdir 指向真正的编译盘
+          sudo rm -rf /workdir
+          sudo ln -sfn "$BUILD_ROOT" /workdir
+        fi
+        echo "TMPDIR=$TMP_ROOT" >> "$GITHUB_ENV"
+        echo "BUILD_ROOT=$BUILD_ROOT" >> "$GITHUB_ENV"
+
+        echo "===== disk AFTER cleanup ====="
+        df -hT / /mnt 2>/dev/null || df -hT /
+        echo "build root: $BUILD_ROOT (free: $(df -Ph "$BUILD_ROOT" | awk 'NR==2 {print $4}'))"
 
     - name: Clone source code
       working-directory: /workdir
@@ -71,6 +100,11 @@ jobs:
       run: |
         [ -e files ] && cp -a files openwrt/
         cp "$CONFIG_FILE" openwrt/.config
+        # 固件不需要内核调试符号：关掉可省数 GB build_dir 空间，也缩短链接时间
+        sed -i \
+          -e 's/^CONFIG_KERNEL_DEBUG_INFO=y/# CONFIG_KERNEL_DEBUG_INFO is not set/' \
+          -e 's/^CONFIG_KERNEL_DEBUG_INFO_REDUCED=y/# CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set/' \
+          openwrt/.config
         chmod +x "$DIY_P2_SH"
         cd openwrt
         "$GITHUB_WORKSPACE/$DIY_P2_SH"
@@ -84,16 +118,20 @@ jobs:
         grep -E '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' .config || true
         echo "===== key plugins ====="
         grep -E '^CONFIG_PACKAGE_(luci-app-homeproxy|sing-box|luci-app-ddns|luci-app-openlist|openlist|vlmcsd|luci-app-vlmcsd|ppp-mod-pppoe)=y$' .config || true
+        df -hT .
         make download -j8
         find dl -size -1024c -exec rm -f {} +
+        df -hT .
 
     - name: Compile the firmware
       id: compile
       run: |
         cd openwrt
         echo "$(nproc) thread compile"
+        df -hT .
         make -j"$(nproc)" || make -j1 || make -j1 V=s
         echo "status=success" >> "$GITHUB_OUTPUT"
+        df -hT .
 
     - name: Check space usage
       if: ${{ !cancelled() }}
